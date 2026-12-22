@@ -1,0 +1,26 @@
+name: Train v3 agent
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Training steps"
+        default: "100"
+        type: string
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python uk_math_wiki_agent-v3.py train --ckpt checkpoints/uk_math_wiki_v3.pt --steps "${{ github.event.inputs.steps || '100' }}" --vocab-size 1024 --fetch-wiki
+      - run: |
+          git config user.name "Vibe Agent"
+          git config user.email "vibe@mistral.ai"
+          git add checkpoints/
+          git commit -m "Train v3 agent: ${{ github.event.inputs.steps || '100' }} steps" || echo "no changes"
+          git push
