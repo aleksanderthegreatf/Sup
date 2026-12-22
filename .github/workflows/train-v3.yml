@@ -1,13 +1,13 @@
 name: Train v3 agent
 on:
   schedule:
-    # Tonight 9pm Sydney (AEDT, UTC+11) = 10:00 UTC, 1000 steps, auto-commit.
+    # Tonight 9pm Sydney (AEDT, UTC+11) = 10:00 UTC, 500 steps, auto-commit.
     - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
       steps:
         description: "Training steps"
-        default: "1000"
+        default: "500"
         type: string
 jobs:
   train:
@@ -20,10 +20,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: python uk_math_wiki_agent_v3.py train --ckpt checkpoints/uk_math_wiki_v3.pt --steps "${{ github.event.inputs.steps || '100' }}" --vocab-size 1024 --fetch-wiki
+      - run: python uk_math_wiki_agent_v3.py train --ckpt checkpoints/uk_math_wiki_v3.pt --steps "${{ github.event.inputs.steps || '500' }}" --vocab-size 1024 --fetch-wiki
       - run: |
           git config user.name "Vibe Agent"
           git config user.email "vibe@mistral.ai"
           git add checkpoints/
-          git commit -m "Train v3 agent: ${{ github.event.inputs.steps || '1000' }} steps" || echo "no changes"
+          git commit -m "Train v3 agent: ${{ github.event.inputs.steps || '500' }} steps" || echo "no changes"
           git push
