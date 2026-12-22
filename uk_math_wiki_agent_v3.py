@@ -22,7 +22,7 @@ import torch.nn.functional as F
 @dataclass
 class ModelConfig:
     vocab_size: int = 1024
-    block_size: int = 256
+    block_size: int = 512
     n_layer: int = 4
     n_head: int = 4
     n_embd: int = 256
@@ -560,6 +560,18 @@ def train_model(
         raise ValueError("Training corpus is too small. Provide a larger --corpus file or pass --fetch-wiki.")
 
     model = TinyUKMathLM(cfg).to(device)
+    start_step = 0
+    if os.path.exists(checkpoint_path):
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=device)
+            if ckpt.get("cfg", {}).get("vocab_size") == actual_vocab and ckpt.get("cfg", {}).get("block_size") == cfg.block_size:
+                model.load_state_dict(ckpt["model_state"])
+                start_step = int(ckpt.get("steps_done", 0))
+                print(f"Resuming training from checkpoint at {start_step} steps")
+            else:
+                print("Checkpoint config differs; training fresh")
+        except Exception as exc:
+            print("Checkpoint load failed; training fresh:", exc)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     max_start = len(data) - cfg.block_size - 1
@@ -576,7 +588,7 @@ def train_model(
         optimizer.step()
 
         if step % 250 == 0 or step == 1:
-            print(f"step {step}/{steps} | loss {loss.item():.4f} | vocab {actual_vocab} | device {device}")
+            print(f"step {start_step + step}/{start_step + steps} | loss {loss.item():.4f} | vocab {actual_vocab} | device {device}")
 
     os.makedirs(os.path.dirname(checkpoint_path) or ".", exist_ok=True)
     torch.save(
@@ -584,6 +596,7 @@ def train_model(
             "cfg": cfg.__dict__,
             "tokenizer": tok.state_dict(),
             "model_state": model.state_dict(),
+            "steps_done": start_step + steps,
         },
         checkpoint_path,
     )
@@ -655,6 +668,19 @@ def looks_like_fact_query(prompt: str) -> bool:
     return p.startswith(starters) or "?" in p
 
 
+REPLY_CHAR_LIMIT = 64
+
+
+def cap_reply(text: str, limit: int = REPLY_CHAR_LIMIT) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if " " in cut:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip(" ,;:-")
+
+
 def ask_agent(model: TinyUKMathLM, tok: BPETokenizer, prompt: str, max_tool_calls: int = 2) -> str:
     # 1. Intent-guarded pre-routing for exact maths
     math_expr = extract_math_expression(prompt)
@@ -701,10 +727,10 @@ def ask_agent(model: TinyUKMathLM, tok: BPETokenizer, prompt: str, max_tool_call
         if not used_wiki and looks_like_fact_query(prompt):
             fact = search_wikipedia(prompt)
             if not fact.startswith("No Wikipedia") and not fact.startswith("Wikipedia lookup failed"):
-                return enforce_uk_english(fact)
-        return enforce_uk_english(clean_reply)
+                return cap_reply(enforce_uk_english(fact))
+        return cap_reply(enforce_uk_english(clean_reply))
 
-    return enforce_uk_english(conversation.split("A: ")[-1].strip())
+    return cap_reply(enforce_uk_english(conversation.split("A: ")[-1].strip()))
 
 
 def main() -> None:
