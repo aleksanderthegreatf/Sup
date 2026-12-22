@@ -492,11 +492,14 @@ def build_training_corpus(
     for us, uk in UNAMBIGUOUS_US_TO_UK.items():
         tool_examples.append(f"Q: How do you spell {us} in British English?\nA: {uk.capitalize()}.\n")
 
-    parts.extend(tool_examples * 40)
+    parts.extend(tool_examples * 41)
     for a in range(1, 41):
         for b in range(1, 26):
             parts.append(f"Q: What is {a} x {b}?\nA: {a * b}.\n")
             parts.append(f"Q: What is {a} + {b}?\nA: {a + b}.\n")
+            parts.append(f"Q: What is {a} - {b}?\nA: {a - b}.\n")
+            if b and a % b == 0:
+                parts.append(f"Q: What is {a} divided by {b}?\nA: {a // b}.\n")
     return "\n".join(parts)
 
 
