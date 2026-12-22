@@ -1,6 +1,12 @@
-"""Minimal web server for the v3 agent: POST /chat {\"message\": \"...\"}."""
+"""Minimal web server for the v3 agent: POST /chat {"message": "..."}.
+
+On boot with no checkpoint, trains TRAIN_STEPS steps (default 250). If
+GITHUB_TOKEN is set, the fresh checkpoint is committed to main so the
+training survives restarts (Render free has no persistent disk).
+"""
 import json
 import os
+import subprocess
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from uk_math_wiki_agent_v3 import ask_agent, load_model, train_model
@@ -8,9 +14,37 @@ from uk_math_wiki_agent_v3 import ask_agent, load_model, train_model
 CKPT = "checkpoints/uk_math_wiki_v3.pt"
 DEVICE = "cpu"
 
+
+def save_checkpoint_to_github():
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        print("GITHUB_TOKEN not set - checkpoint stays local only.")
+        return
+    repo = os.environ.get("REPO", "aleksanderthegreatf/Sup")
+    remote = "https://x-access-token:" + token + "@github.com/" + repo + ".git"
+    cmds = [
+        ["git", "remote", "set-url", "origin", remote],
+        ["git", "config", "user.name", "render-trainer"],
+        ["git", "config", "user.email", "trainer@render"],
+        ["git", "add", CKPT],
+        ["git", "commit", "-m", "Checkpoint from Render boot-training"],
+        ["git", "push", "origin", "HEAD:main"],
+    ]
+    for cmd in cmds:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0 and "nothing to commit" not in result.stdout:
+            print("git step failed:", cmd, result.stderr[:300])
+            return
+    print("Checkpoint pushed to main.")
+
+
 if not os.path.exists(CKPT):
-    print("No checkpoint found - training one first (100 steps)...")
-    train_model(CKPT, steps=100, fetch_wiki=True)
+    steps = int(os.environ.get("TRAIN_STEPS", "250"))
+    print(f"No checkpoint found - training {steps} steps on boot...")
+    train_model(CKPT, steps=steps, fetch_wiki=True)
+    save_checkpoint_to_github()
+else:
+    print("Checkpoint found - skipping boot training.")
 
 model, tok = load_model(CKPT, DEVICE)
 
