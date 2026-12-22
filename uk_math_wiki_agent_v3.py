@@ -463,6 +463,40 @@ DEFAULT_UK_TOPICS = [
 ]
 
 
+
+PROSE_LESSONS = [
+    "The United Kingdom is made up of England, Scotland, Wales and Northern Ireland. London is the capital of England and the largest city in the United Kingdom. Edinburgh is the capital of Scotland, Cardiff is the capital of Wales, and Belfast is the capital of Northern Ireland.",
+    "Water freezes at zero degrees Celsius and boils at one hundred degrees Celsius. Rain falls when water vapour in the clouds cools and condenses into droplets. The sun is a star that gives the Earth light and warmth every day.",
+    "William Shakespeare was an English playwright who wrote Romeo and Juliet, Hamlet and Macbeth. Charles Dickens was a famous English novelist who wrote Oliver Twist and A Christmas Carol. Jane Austen wrote Pride and Prejudice, one of the most loved novels in the English language.",
+    "Isaac Newton formulated the laws of motion and the law of universal gravitation. Albert Einstein developed the theory of relativity. Marie Curie was a pioneering scientist who studied radioactivity and won two Nobel Prizes.",
+    "To make a cup of tea, boil fresh water in a kettle, warm the pot, add one teaspoon of tea leaves per person, and let it brew for three minutes. Pour the tea through a strainer, then add milk if you like. Most people in Britain enjoy a cup of tea in the afternoon.",
+    "The River Thames flows through southern England and passes through London. The Nile is the longest river in Africa, and the Amazon carries more water than any other river in the world. Mount Everest, on the border of Nepal and China, is the highest mountain above sea level.",
+    "A sentence usually begins with a capital letter and ends with a full stop, a question mark or an exclamation mark. Every proper sentence needs a subject and a verb. A paragraph is a group of sentences about one main idea.",
+    "Addition combines numbers, subtraction takes one number away from another, multiplication adds a number to itself repeatedly, and division splits a number into equal groups. To work out the area of a rectangle, multiply its length by its width. The answer to an addition sum is called the sum, and the answer to a multiplication is called the product.",
+    "Photosynthesis is the process by which green plants use sunlight, water and carbon dioxide to make their own food and release oxygen. Bees carry pollen from flower to flower, which helps plants produce fruit and seeds. Trees take in carbon dioxide and give out the oxygen we breathe.",
+    "The Second World War began in 1939 and ended in 1945. The First World War lasted from 1914 to 1918. The Great Fire of London happened in 1666 and destroyed much of the old city.",
+    "A healthy diet includes plenty of fruit and vegetables, some protein such as fish, eggs or beans, and wholegrain bread or rice. Drinking water keeps the body working well. Regular exercise, such as walking, swimming or cycling, keeps the heart strong.",
+    "Mammals are warm-blooded animals that feed their young on milk. Birds have feathers and most of them can fly. Fish breathe through gills and live in water. Insects have six legs and their bodies are divided into three parts.",
+    "The Eurotunnel carries trains beneath the English Channel between Folkestone and Calais. The London Underground, which locals call the Tube, is the oldest underground railway in the world. Trains in Britain run on the left-hand track.",
+    "Good manners matter: say please when you ask for something, thank you when you receive it, and excuse me when you interrupt. Listen carefully when others speak, and wait your turn before you answer.",
+    "The moon travels around the Earth, and the Earth travels around the sun. The Earth spins on its axis once every twenty-four hours, which gives us day and night. A leap year happens every four years and adds a day to February.",
+    "Australia is both a country and a continent, and its capital is Canberra. Canada is the second largest country in the world by area. India has more people than any other country. Brazil is famous for the Amazon rainforest and carnival in Rio de Janeiro.",
+    "Music is organised sound. An orchestra contains strings, woodwind, brass and percussion. Beethoven wrote nine symphonies even after he lost his hearing. The violin has four strings and is played with a bow.",
+    "Recycling saves energy and raw materials. Glass, paper, metal and some plastics can be recycled again and again. Switching off lights you are not using saves electricity. Walking or cycling instead of driving keeps the air cleaner.",
+    "The internet connects computers all over the world, and a web browser is a programme used to visit websites. A password protects your account, so never share it with anyone. Always check that a message is genuine before you click a link.",
+    "In Britain, drivers keep to the left and pedestrians look right before crossing. A red traffic light means stop, an amber light means wait, and a green light means go. Always wear a seatbelt, and children ride in car seats.",
+    "The British summer is warm and the winter is cool, with rain possible in every season. Snow is most common in the Scottish mountains. Spring brings blossom and longer days, while autumn paints the leaves gold and brown.",
+    "Dinosaurs lived on Earth millions of years ago and died out long before people appeared. Fossils are the remains of ancient plants and animals preserved in rock. Scientists called palaeontologists dig up fossils to learn about the past.",
+    "Bread is made from flour, water, yeast and salt. The yeast makes the dough rise, and the oven bakes the loaf until the crust is golden. A traditional full English breakfast includes eggs, bacon, sausages, baked beans and toast.",
+    "Football is the most popular sport in the world; each team has eleven players and the goalkeeper guards the net. Cricket is played with a bat and ball over five days in a Test match. Wimbledon, the famous tennis championship, is played on grass in London every summer.",
+    "A library is a quiet place where you may borrow books free of charge. A dictionary explains what words mean and how to spell them. An atlas is a book of maps. Reading a little every day improves your vocabulary and your writing.",
+    "The Prime Minister leads the government of the United Kingdom and lives at Number Ten Downing Street. Parliament makes the country's laws and meets at the Palace of Westminster. Laws are debated in the House of Commons and the House of Lords.",
+    "Salt dissolves in water, but sand does not. Iron rusts when it meets air and moisture. Magnets attract objects made of iron or steel. Sound travels faster through water than through air, and light travels faster than sound, which is why you see lightning before you hear thunder.",
+    "Kindness costs nothing: hold the door for the person behind you, help a neighbour with heavy bags, and speak politely to everyone. A good friend keeps promises, tells the truth and forgives mistakes.",
+    "The sunrise marks the beginning of the day and the sunset its end. Farmers plough the fields in spring, sow the seed, and harvest the crops in autumn. Sheep graze on the hillsides of Wales and Yorkshire, and cows graze in the meadows of the west country.",
+    "Writing well means thinking clearly. Plan your ideas, write them in complete sentences, and check your spelling and punctuation before you finish. Read your work aloud; if a sentence is hard to say, it is usually hard to read.",
+]
+
 def build_training_corpus(
     extra_file: Optional[str] = None,
     fetch_wiki: bool = False,
@@ -492,7 +526,8 @@ def build_training_corpus(
     for us, uk in UNAMBIGUOUS_US_TO_UK.items():
         tool_examples.append(f"Q: How do you spell {us} in British English?\nA: {uk.capitalize()}.\n")
 
-    parts.extend(tool_examples * 118)
+    parts.extend(tool_examples * 60)
+    parts.extend(PROSE_LESSONS * 100)
     for a in range(1, 41):
         for b in range(1, 26):
             parts.append(f"Q: What is {a} x {b}?\nA: {a * b}.\n")
