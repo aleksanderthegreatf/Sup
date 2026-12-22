@@ -60,6 +60,46 @@ else:
 model, tok = load_model(CKPT, DEVICE)
 
 
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UK Math Wiki Agent v3</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;
+margin:0;display:flex;flex-direction:column;height:100vh}
+h1{font-size:1.1rem;padding:1rem;margin:0;background:#1e293b}
+#log{flex:1;overflow-y:auto;padding:1rem}
+.msg{margin:.5rem 0;padding:.6rem 1rem;border-radius:10px;max-width:80%}
+.you{background:#2563eb;margin-left:auto}
+.bot{background:#334155}
+form{display:flex;gap:.5rem;padding:1rem;background:#1e293b}
+input{flex:1;padding:.7rem;border-radius:8px;border:0;background:#0f172a;
+color:#e2e8f0;font-size:1rem}
+button{padding:.7rem 1.2rem;border:0;border-radius:8px;background:#2563eb;
+color:#fff;font-size:1rem;cursor:pointer}
+button:disabled{opacity:.5}
+</style></head><body>
+<h1>UK English + Maths + Wikipedia Agent (v3)</h1>
+<div id="log"></div>
+<form id="f"><input id="m" placeholder="Ask me something..." autocomplete="off"
+autofocus><button id="b">Send</button></form>
+<script>
+const log=document.getElementById("log"),f=document.getElementById("f"),
+m=document.getElementById("m"),b=document.getElementById("b");
+function add(t,cls){const d=document.createElement("div");d.className="msg "+cls;
+d.textContent=t;log.appendChild(d);log.scrollTop=log.scrollHeight;return d}
+f.onsubmit=async e=>{e.preventDefault();const q=m.value.trim();if(!q)return;
+add(q,"you");m.value="";b.disabled=true;
+const wait=add("Thinking...","bot");
+try{const r=await fetch("/chat",{method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({message:q})});
+const j=await r.json();wait.textContent=j.reply||j.error||"(empty response)";}
+catch(err){wait.textContent="Connection error: "+err;}
+b.disabled=false;m.focus();};
+</script></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json"):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -70,7 +110,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        self._send(200, {"status": "ok", "agent": "uk-math-wiki-v3"})
+        if self.path == "/chat":
+            return self._send(200, {"status": "ok", "agent": "uk-math-wiki-v3"})
+        page = PAGE.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def do_POST(self):
         if self.path != "/chat":
