@@ -1,6 +1,6 @@
 """Minimal web server for the v3 agent: POST /chat {"message": "..."}.
 
-On boot with no checkpoint, trains TRAIN_STEPS steps (default 100). If
+On boot with no checkpoint, trains TRAIN_STEPS steps (default 250). If
 GITHUB_TOKEN is set, the fresh checkpoint is committed to main so the
 training survives restarts (Render free has no persistent disk).
 """
@@ -48,7 +48,7 @@ def save_checkpoint_to_github():
 
 
 if not os.path.exists(CKPT):
-    steps = int(os.environ.get("TRAIN_STEPS", "100"))
+    steps = int(os.environ.get("TRAIN_STEPS", "250"))
     print(f"No checkpoint found - training {steps} steps on boot...")
     train_model(CKPT, steps=steps,
                 batch_size=int(os.environ.get("BATCH_SIZE", "4")),
