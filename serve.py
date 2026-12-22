@@ -7,9 +7,17 @@ training survives restarts (Render free has no persistent disk).
 import json
 import os
 import subprocess
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import torch
+
 from uk_math_wiki_agent_v3 import ask_agent, load_model, train_model
+
+torch.set_num_threads(1)
 
 CKPT = "checkpoints/uk_math_wiki_v3.pt"
 DEVICE = "cpu"
@@ -42,7 +50,9 @@ def save_checkpoint_to_github():
 if not os.path.exists(CKPT):
     steps = int(os.environ.get("TRAIN_STEPS", "250"))
     print(f"No checkpoint found - training {steps} steps on boot...")
-    train_model(CKPT, steps=steps, fetch_wiki=True)
+    train_model(CKPT, steps=steps,
+                batch_size=int(os.environ.get("BATCH_SIZE", "4")),
+                fetch_wiki=True)
     save_checkpoint_to_github()
 else:
     print("Checkpoint found - skipping boot training.")
