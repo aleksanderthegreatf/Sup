@@ -489,10 +489,14 @@ def build_training_corpus(
         "Q: Who invented the telephone?\nA: [WIKI: who invented the telephone]\n[WIKI_RESULT]: Alexander Graham Bell was a Scottish-born inventor.\nA: Alexander Graham Bell is credited with patenting the first practical telephone.\n",
         "Q: Tell me about Alan Turing.\nA: [WIKI: Alan Turing]\n[WIKI_RESULT]: Alan Mathison Turing was an English mathematician and computer scientist.\nA: Alan Turing was an English mathematician and pioneering computer scientist.\n",
     ]
-    for us, uk in list(UNAMBIGUOUS_US_TO_UK.items())[:25]:
+    for us, uk in UNAMBIGUOUS_US_TO_UK.items():
         tool_examples.append(f"Q: How do you spell {us} in British English?\nA: {uk.capitalize()}.\n")
 
     parts.extend(tool_examples * 40)
+    for a in range(1, 41):
+        for b in range(1, 26):
+            parts.append(f"Q: What is {a} x {b}?\nA: {a * b}.\n")
+            parts.append(f"Q: What is {a} + {b}?\nA: {a + b}.\n")
     return "\n".join(parts)
 
 
