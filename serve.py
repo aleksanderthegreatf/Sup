@@ -16,7 +16,8 @@ DEVICE = "cpu"
 
 
 def save_checkpoint_to_github():
-    token = os.environ.get("GITHUB_TOKEN")
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get(
+        "HELLO_SUP") or os.environ.get("HELLO-SUP")
     if not token:
         print("GITHUB_TOKEN not set - checkpoint stays local only.")
         return
