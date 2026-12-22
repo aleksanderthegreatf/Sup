@@ -1,0 +1,721 @@
+import argparse
+import ast
+import json
+import math
+import operator
+import os
+import re
+import urllib.parse
+import urllib.request
+from collections import Counter
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# -----------------------------
+# 1. Config & Subword BPE Tokenizer
+# -----------------------------
+@dataclass
+class ModelConfig:
+    vocab_size: int = 1024
+    block_size: int = 256
+    n_layer: int = 4
+    n_head: int = 4
+    n_embd: int = 256
+    dropout: float = 0.1
+
+
+class BPETokenizer:
+    """Self-contained byte-level BPE tokenizer (no external tokenizer libraries needed)."""
+
+    def __init__(self, target_vocab_size: int = 1024):
+        self.target_vocab_size = max(256, target_vocab_size)
+        self.merges: Dict[Tuple[int, int], int] = {}
+        self.vocab: Dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+
+    def train(self, text: str) -> None:
+        ids = list(text.encode("utf-8", errors="replace"))
+        self.merges = {}
+        self.vocab = {i: bytes([i]) for i in range(256)}
+        num_merges = self.target_vocab_size - 256
+
+        for i in range(num_merges):
+            if len(ids) < 2:
+                break
+            counts = Counter(zip(ids, ids[1:]))
+            if not counts:
+                break
+            pair, freq = counts.most_common(1)[0]
+            if freq < 2:
+                break
+            new_id = 256 + i
+            self.merges[pair] = new_id
+            self.vocab[new_id] = self.vocab[pair[0]] + self.vocab[pair[1]]
+            ids = self._merge_pair(ids, pair, new_id)
+
+    @staticmethod
+    def _merge_pair(ids: List[int], pair: Tuple[int, int], new_id: int) -> List[int]:
+        out: List[int] = []
+        i = 0
+        n = len(ids)
+        while i < n:
+            if i < n - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+                out.append(new_id)
+                i += 2
+            else:
+                out.append(ids[i])
+                i += 1
+        return out
+
+    def encode(self, text: str) -> List[int]:
+        ids = list(text.encode("utf-8", errors="replace"))
+        while len(ids) >= 2:
+            counts = Counter(zip(ids, ids[1:]))
+            best_pair = min(counts, key=lambda p: self.merges.get(p, float("inf")))
+            if best_pair not in self.merges:
+                break
+            ids = self._merge_pair(ids, best_pair, self.merges[best_pair])
+        return ids
+
+    def decode(self, ids: List[int]) -> str:
+        raw = b"".join(self.vocab[i] for i in ids if i in self.vocab)
+        return raw.decode("utf-8", errors="replace")
+
+    def state_dict(self) -> dict:
+        return {
+            "target_vocab_size": self.target_vocab_size,
+            "merges": [[p[0], p[1], idx] for p, idx in self.merges.items()],
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict) -> "BPETokenizer":
+        tok = cls(target_vocab_size=state["target_vocab_size"])
+        for a, b, idx in state["merges"]:
+            tok.merges[(a, b)] = idx
+            tok.vocab[idx] = tok.vocab[a] + tok.vocab[b]
+        return tok
+
+
+# -----------------------------
+# 2. Tiny Decoder Transformer
+# -----------------------------
+class CausalSelfAttention(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        assert cfg.n_embd % cfg.n_head == 0
+        self.n_head = cfg.n_head
+        self.head_dim = cfg.n_embd // cfg.n_head
+        self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)
+        self.proj = nn.Linear(cfg.n_embd, cfg.n_embd)
+        self.drop = nn.Dropout(cfg.dropout)
+        self.register_buffer(
+            "mask",
+            torch.tril(torch.ones(cfg.block_size, cfg.block_size)).view(
+                1, 1, cfg.block_size, cfg.block_size
+            ),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        qkv = self.qkv(x).view(B, T, 3, self.n_head, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        att = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
+        att = self.drop(F.softmax(att, dim=-1))
+        out = (att @ v).transpose(1, 2).contiguous().view(B, T, C)
+        return self.drop(self.proj(out))
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(cfg.n_embd)
+        self.attn = CausalSelfAttention(cfg)
+        self.ln2 = nn.LayerNorm(cfg.n_embd)
+        self.mlp = nn.Sequential(
+            nn.Linear(cfg.n_embd, 4 * cfg.n_embd),
+            nn.GELU(),
+            nn.Linear(4 * cfg.n_embd, cfg.n_embd),
+            nn.Dropout(cfg.dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x))
+        x = x + self.mlp(self.ln2(x))
+        return x
+
+
+class TinyUKMathLM(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+        self.pos_emb = nn.Embedding(cfg.block_size, cfg.n_embd)
+        self.drop = nn.Dropout(cfg.dropout)
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        self.ln_f = nn.LayerNorm(cfg.n_embd)
+        self.head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
+
+    def forward(
+        self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        B, T = idx.shape
+        if T > self.cfg.block_size:
+            idx = idx[:, -self.cfg.block_size :]
+            if targets is not None:
+                targets = targets[:, -self.cfg.block_size :]
+            T = idx.shape[1]
+
+        pos = torch.arange(0, T, device=idx.device).unsqueeze(0)
+        x = self.drop(self.tok_emb(idx) + self.pos_emb(pos))
+        for block in self.blocks:
+            x = block(x)
+        logits = self.head(self.ln_f(x))
+
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+        return logits, loss
+
+    @torch.no_grad()
+    def generate(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int = 120,
+        temperature: float = 0.7,
+        top_k: int = 40,
+    ) -> torch.Tensor:
+        for _ in range(max_new_tokens):
+            idx_cond = idx[:, -self.cfg.block_size :]
+            logits, _ = self(idx_cond)
+            logits = logits[:, -1, :] / max(temperature, 1e-5)
+            if top_k > 0:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = float("-inf")
+            probs = F.softmax(logits, dim=-1)
+            next_id = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, next_id), dim=1)
+        return idx
+
+
+# -----------------------------
+# 3. Safe AST Calculator & Unambiguous UK English Normaliser
+# -----------------------------
+_SAFE_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def safe_calculate(expr: str) -> str:
+    """Evaluate arithmetic expressions safely without eval()."""
+    cleaned = expr.replace("×", "*").replace("÷", "/").replace("^", "**").strip()
+    cleaned = re.sub(r"[^0-9+\-*/().%\s]", "", cleaned)
+    if not cleaned:
+        return "Invalid expression."
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_OPS:
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+                raise ValueError("Exponent too large")
+            return _SAFE_OPS[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_OPS:
+            return _SAFE_OPS[type(node.op)](_eval(node.operand))
+        raise ValueError("Unsupported operation")
+
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+        result = _eval(tree)
+        if isinstance(result, float) and result.is_integer():
+            return str(int(result))
+        return f"{result:.10g}" if isinstance(result, float) else str(result)
+    except Exception as exc:
+        return f"Calculation error: {exc}"
+
+
+# Only includes lexically unambiguous US -> UK mappings.
+# POS-ambiguous words (practice/practise, license/licence, check/cheque,
+# tire/tyre, program/programme) are excluded so noun/verb roles aren't corrupted.
+UNAMBIGUOUS_US_TO_UK = {
+    "color": "colour",
+    "colors": "colours",
+    "colored": "coloured",
+    "coloring": "colouring",
+    "colorful": "colourful",
+    "flavor": "flavour",
+    "flavors": "flavours",
+    "flavored": "flavoured",
+    "honor": "honour",
+    "honors": "honours",
+    "honored": "honoured",
+    "honorable": "honourable",
+    "humor": "humour",
+    "humorous": "humorous",
+    "labor": "labour",
+    "labors": "labours",
+    "neighbor": "neighbour",
+    "neighbors": "neighbours",
+    "neighborhood": "neighbourhood",
+    "behavior": "behaviour",
+    "behaviors": "behaviours",
+    "behavioral": "behavioural",
+    "favor": "favour",
+    "favors": "favours",
+    "favorite": "favourite",
+    "favorites": "favourites",
+    "favorable": "favourable",
+    "center": "centre",
+    "centers": "centres",
+    "centered": "centred",
+    "meter": "metre",
+    "meters": "metres",
+    "kilometer": "kilometre",
+    "kilometers": "kilometres",
+    "centimeter": "centimetre",
+    "centimeters": "centimetres",
+    "millimeter": "millimetre",
+    "millimeters": "millimetres",
+    "liter": "litre",
+    "liters": "litres",
+    "theater": "theatre",
+    "theaters": "theatres",
+    "fiber": "fibre",
+    "fibers": "fibres",
+    "organize": "organise",
+    "organized": "organised",
+    "organizing": "organising",
+    "organization": "organisation",
+    "organizations": "organisations",
+    "realize": "realise",
+    "realized": "realised",
+    "realizing": "realising",
+    "realization": "realisation",
+    "recognize": "recognise",
+    "recognized": "recognised",
+    "recognizing": "recognising",
+    "recognition": "recognition",
+    "analyze": "analyse",
+    "analyzed": "analysed",
+    "analyzing": "analysing",
+    "apologize": "apologise",
+    "apologized": "apologised",
+    "criticize": "criticise",
+    "criticized": "criticised",
+    "emphasize": "emphasise",
+    "emphasized": "emphasised",
+    "specialize": "specialise",
+    "specialized": "specialised",
+    "defense": "defence",
+    "offense": "offence",
+    "pretense": "pretence",
+    "catalog": "catalogue",
+    "catalogs": "catalogues",
+    "dialog": "dialogue",
+    "dialogs": "dialogues",
+    "traveling": "travelling",
+    "traveled": "travelled",
+    "traveler": "traveller",
+    "travelers": "travellers",
+    "canceled": "cancelled",
+    "canceling": "cancelling",
+    "modeling": "modelling",
+    "modeled": "modelled",
+    "labeled": "labelled",
+    "labeling": "labelling",
+    "jewelry": "jewellery",
+    "gray": "grey",
+    "aluminum": "aluminium",
+    "skeptic": "sceptic",
+    "skeptical": "sceptical",
+    "skepticism": "scepticism",
+    "maneuver": "manoeuvre",
+    "maneuvers": "manoeuvres",
+    "pediatric": "paediatric",
+    "encyclopedia": "encyclopaedia",
+    "aging": "ageing",
+    "judgment": "judgement",
+    "fulfill": "fulfil",
+    "enrollment": "enrolment",
+    "skillful": "skilful",
+}
+
+
+def enforce_uk_english(text: str) -> str:
+    """Convert unambiguous US spellings to British English while preserving case."""
+    def _replace(match: re.Match) -> str:
+        word = match.group(0)
+        uk = UNAMBIGUOUS_US_TO_UK.get(word.lower())
+        if not uk:
+            return word
+        if word.isupper():
+            return uk.upper()
+        if word[0].isupper():
+            return uk.capitalize()
+        return uk
+
+    pattern = re.compile(
+        r"\b(" + "|".join(re.escape(k) for k in UNAMBIGUOUS_US_TO_UK) + r")\b",
+        re.IGNORECASE,
+    )
+    return pattern.sub(_replace, text)
+
+
+# -----------------------------
+# 4. Wikipedia Search (Full Search + Extract Fallback)
+# -----------------------------
+def _wiki_get(params: dict) -> dict:
+    query_str = urllib.parse.urlencode(params)
+    url = f"https://en.wikipedia.org/w/api.php?{query_str}"
+    req = urllib.request.Request(url, headers={"User-Agent": "UKMathWikiAgent/3.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def search_wikipedia(query: str, sentences: int = 3) -> str:
+    """Search Wikipedia using full-text search first, then fetch the top page extract."""
+    try:
+        search_payload = _wiki_get(
+            {
+                "action": "query",
+                "format": "json",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": "3",
+            }
+        )
+        hits = search_payload.get("query", {}).get("search", [])
+        if not hits:
+            return "No Wikipedia results found."
+
+        best_title = hits[0]["title"]
+        extract_payload = _wiki_get(
+            {
+                "action": "query",
+                "format": "json",
+                "prop": "extracts",
+                "exintro": "1",
+                "explaintext": "1",
+                "exsentences": str(sentences),
+                "titles": best_title,
+                "redirects": "1",
+            }
+        )
+        pages = extract_payload.get("query", {}).get("pages", {})
+        for _, page in pages.items():
+            extract = page.get("extract")
+            if extract:
+                return f"{best_title}: {extract.strip()}"
+
+        snippet = re.sub(r"<[^>]+>", "", hits[0].get("snippet", "")).strip()
+        return f"{best_title}: {snippet}" if snippet else "No Wikipedia summary found."
+    except Exception as exc:
+        return f"Wikipedia lookup failed: {exc}"
+
+
+# -----------------------------
+# 5. Corpus Builder & Training
+# -----------------------------
+def fetch_uk_wiki_corpus(topics: List[str], out_path: str) -> str:
+    """Optionally download British English Wikipedia articles to build a training corpus."""
+    articles = []
+    for topic in topics:
+        text = search_wikipedia(topic, sentences=10)
+        if not text.startswith("Wikipedia lookup failed") and not text.startswith("No Wikipedia"):
+            articles.append(enforce_uk_english(text))
+    combined = "\n\n".join(articles)
+    if combined:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(combined)
+    return combined
+
+
+DEFAULT_UK_TOPICS = [
+    "United Kingdom",
+    "British English",
+    "London",
+    "Alan Turing",
+    "Isaac Newton",
+    "Ada Lovelace",
+    "Royal Society",
+    "University of Oxford",
+    "University of Cambridge",
+    "BBC",
+    "Industrial Revolution",
+    "Mathematics",
+]
+
+
+def build_training_corpus(
+    extra_file: Optional[str] = None,
+    fetch_wiki: bool = False,
+    cache_path: str = "data/uk_corpus.txt",
+) -> str:
+    parts: List[str] = []
+
+    if extra_file and os.path.exists(extra_file):
+        with open(extra_file, "r", encoding="utf-8") as f:
+            parts.append(enforce_uk_english(f.read()))
+
+    if os.path.exists(cache_path):
+        with open(cache_path, "r", encoding="utf-8") as f:
+            parts.append(enforce_uk_english(f.read()))
+    elif fetch_wiki:
+        print("Downloading British English Wikipedia articles for training corpus...")
+        fetched = fetch_uk_wiki_corpus(DEFAULT_UK_TOPICS, cache_path)
+        if fetched:
+            parts.append(fetched)
+
+    tool_examples = [
+        "Q: What is 137 * 214?\nA: [CALC: 137 * 214]\n[CALC_RESULT]: 29318\nA: 29318.\n",
+        "Q: Calculate (482 + 918) / 14.\nA: [CALC: (482 + 918) / 14]\n[CALC_RESULT]: 100\nA: 100.\n",
+        "Q: Who invented the telephone?\nA: [WIKI: who invented the telephone]\n[WIKI_RESULT]: Alexander Graham Bell was a Scottish-born inventor.\nA: Alexander Graham Bell is credited with patenting the first practical telephone.\n",
+        "Q: Tell me about Alan Turing.\nA: [WIKI: Alan Turing]\n[WIKI_RESULT]: Alan Mathison Turing was an English mathematician and computer scientist.\nA: Alan Turing was an English mathematician and pioneering computer scientist.\n",
+    ]
+    for us, uk in list(UNAMBIGUOUS_US_TO_UK.items())[:25]:
+        tool_examples.append(f"Q: How do you spell {us} in British English?\nA: {uk.capitalize()}.\n")
+
+    parts.extend(tool_examples * 40)
+    return "\n".join(parts)
+
+
+def train_model(
+    checkpoint_path: str,
+    steps: int = 1500,
+    batch_size: int = 32,
+    lr: float = 3e-4,
+    vocab_size: int = 1024,
+    corpus_file: Optional[str] = None,
+    fetch_wiki: bool = False,
+) -> None:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    text = build_training_corpus(extra_file=corpus_file, fetch_wiki=fetch_wiki)
+
+    tok = BPETokenizer(target_vocab_size=vocab_size)
+    tok.train(text)
+    actual_vocab = len(tok.vocab)
+    data = torch.tensor(tok.encode(text), dtype=torch.long)
+
+    cfg = ModelConfig(vocab_size=actual_vocab)
+    if len(data) <= cfg.block_size + 1:
+        raise ValueError("Training corpus is too small. Provide a larger --corpus file or pass --fetch-wiki.")
+
+    model = TinyUKMathLM(cfg).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+
+    max_start = len(data) - cfg.block_size - 1
+    model.train()
+    for step in range(1, steps + 1):
+        starts = torch.randint(0, max_start, (batch_size,))
+        x = torch.stack([data[s : s + cfg.block_size] for s in starts]).to(device)
+        y = torch.stack([data[s + 1 : s + cfg.block_size + 1] for s in starts]).to(device)
+
+        _, loss = model(x, y)
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+        if step % 250 == 0 or step == 1:
+            print(f"step {step}/{steps} | loss {loss.item():.4f} | vocab {actual_vocab} | device {device}")
+
+    os.makedirs(os.path.dirname(checkpoint_path) or ".", exist_ok=True)
+    torch.save(
+        {
+            "cfg": cfg.__dict__,
+            "tokenizer": tok.state_dict(),
+            "model_state": model.state_dict(),
+        },
+        checkpoint_path,
+    )
+    print(f"Saved checkpoint to {checkpoint_path}")
+
+
+# -----------------------------
+# 6. Intent-Guarded Router + Agent Loop
+# -----------------------------
+def load_model(checkpoint_path: str, device: str) -> Tuple[TinyUKMathLM, BPETokenizer]:
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    cfg = ModelConfig(**ckpt["cfg"])
+    tok = BPETokenizer.from_state_dict(ckpt["tokenizer"])
+    model = TinyUKMathLM(cfg).to(device)
+    model.load_state_dict(ckpt["model_state"])
+    model.eval()
+    return model, tok
+
+
+_MATH_INTENT_RE = re.compile(
+    r"\b(what is|what's|whats|calculate|compute|solve|evaluate|sum of|product of|divide|multiply|add|subtract|equals)\b|[=?]",
+    re.IGNORECASE,
+)
+
+
+def extract_math_expression(prompt: str) -> Optional[str]:
+    """Extract an arithmetic expression only when math intent is clear (avoids '1914-1918' date ranges)."""
+    cleaned = prompt.replace("×", "*").replace("÷", "/").replace("^", "**").strip()
+    has_intent = bool(_MATH_INTENT_RE.search(cleaned))
+
+    # Match standalone arithmetic expression (entire string is numbers/operators)
+    pure_expr = re.fullmatch(r"[0-9\s+\-*/().%]+", cleaned)
+    if pure_expr:
+        candidate = pure_expr.group(0).strip()
+        # Reject unspaced '1914-1918' style year ranges unless explicit math intent exists
+        if re.fullmatch(r"\d{4}-\d{4}", candidate):
+            return None
+        if re.search(r"[+\-*/%]", candidate):
+            return candidate
+
+    if not has_intent:
+        return None
+
+    match = re.search(r"([0-9][0-9\s+\-*/().%]*[+\-*/%][0-9\s+\-*/().%]*[0-9)])", cleaned)
+    if not match:
+        return None
+
+    candidate = match.group(1).strip()
+    # Still guard against hyphenated year ranges like "What happened in 1914-1918?"
+    if re.fullmatch(r"\d{4}-\d{4}", candidate):
+        return None
+    return candidate
+
+
+def looks_like_fact_query(prompt: str) -> bool:
+    p = prompt.strip().lower()
+    starters = (
+        "who ",
+        "what ",
+        "where ",
+        "when ",
+        "why ",
+        "how ",
+        "tell me about",
+        "define ",
+        "explain ",
+        "history of",
+    )
+    return p.startswith(starters) or "?" in p
+
+
+def ask_agent(model: TinyUKMathLM, tok: BPETokenizer, prompt: str, max_tool_calls: int = 2) -> str:
+    # 1. Intent-guarded pre-routing for exact maths
+    math_expr = extract_math_expression(prompt)
+    if math_expr:
+        ans = safe_calculate(math_expr)
+        if not ans.startswith("Calculation error") and not ans.startswith("Invalid"):
+            return enforce_uk_english(f"{math_expr} = {ans}")
+
+    # 2. Check direct US -> UK spelling lookup queries
+    spell_match = re.search(r"spell\s+['\"]?([a-zA-Z]+)['\"]?", prompt, re.IGNORECASE)
+    if spell_match:
+        word = spell_match.group(1).lower()
+        if word in UNAMBIGUOUS_US_TO_UK:
+            return f"In British English, '{word}' is spelt '{UNAMBIGUOUS_US_TO_UK[word]}'."
+
+    # 3. Model generation with [CALC: ...] and [WIKI: ...] tool loop + search fallback
+    device = next(model.parameters()).device
+    conversation = f"System: Reply in British English.\nQ: {prompt}\nA: "
+    used_wiki = False
+
+    for _ in range(max_tool_calls + 1):
+        prompt_ids = tok.encode(conversation)
+        ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        out_ids = model.generate(ids, max_new_tokens=90, temperature=0.7)[0].tolist()
+        completion = tok.decode(out_ids[len(prompt_ids) :]).split("\nQ:")[0]
+
+        calc_match = re.search(r"\[CALC:\s*([^\]]+)\]", completion)
+        if calc_match:
+            expr = calc_match.group(1).strip()
+            res = safe_calculate(expr)
+            conversation += f"[CALC: {expr}]\n[CALC_RESULT]: {res}\nA: "
+            continue
+
+        wiki_match = re.search(r"\[WIKI:\s*([^\]]+)\]", completion)
+        if wiki_match:
+            topic = wiki_match.group(1).strip()
+            fact = search_wikipedia(topic)
+            used_wiki = True
+            conversation += f"[WIKI: {topic}]\n[WIKI_RESULT]: {fact}\nA: "
+            continue
+
+        clean_reply = completion.strip()
+        # Fallback: if the small model didn't emit [WIKI:] on a factual question, search directly
+        if not used_wiki and looks_like_fact_query(prompt):
+            fact = search_wikipedia(prompt)
+            if not fact.startswith("No Wikipedia") and not fact.startswith("Wikipedia lookup failed"):
+                return enforce_uk_english(fact)
+        return enforce_uk_english(clean_reply)
+
+    return enforce_uk_english(conversation.split("A: ")[-1].strip())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="UK English + Maths + Wikipedia AI Agent v3")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_train = sub.add_parser("train")
+    p_train.add_argument("--ckpt", default="checkpoints/uk_math_wiki_v3.pt")
+    p_train.add_argument("--steps", type=int, default=1500)
+    p_train.add_argument("--batch-size", type=int, default=32)
+    p_train.add_argument("--lr", type=float, default=3e-4)
+    p_train.add_argument("--vocab-size", type=int, default=1024)
+    p_train.add_argument("--corpus", default=None, help="Path to local .txt corpus")
+    p_train.add_argument("--fetch-wiki", action="store_true", help="Fetch British English Wikipedia articles for training")
+
+    p_chat = sub.add_parser("chat")
+    p_chat.add_argument("--ckpt", default="checkpoints/uk_math_wiki_v3.pt")
+
+    p_wiki = sub.add_parser("wiki")
+    p_wiki.add_argument("query")
+
+    p_calc = sub.add_parser("calc")
+    p_calc.add_argument("expression")
+
+    args = parser.parse_args()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    if args.cmd == "train":
+        train_model(
+            args.ckpt,
+            args.steps,
+            args.batch_size,
+            args.lr,
+            args.vocab_size,
+            args.corpus,
+            args.fetch_wiki,
+        )
+    elif args.cmd == "wiki":
+        print(enforce_uk_english(search_wikipedia(args.query)))
+    elif args.cmd == "calc":
+        print(safe_calculate(args.expression))
+    elif args.cmd == "chat":
+        if not os.path.exists(args.ckpt):
+            print(f"Checkpoint not found at {args.ckpt}. Run `train` first.")
+            return
+        model, tok = load_model(args.ckpt, device)
+        print("Ready (Ctrl+C to exit).")
+        while True:
+            q = input("\nYou: ").strip()
+            if not q:
+                continue
+            print("Agent:", ask_agent(model, tok, q))
+
+
+if __name__ == "__main__":
+    main()
