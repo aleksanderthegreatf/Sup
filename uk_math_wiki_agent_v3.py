@@ -11,6 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+import hashlib
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -564,7 +565,11 @@ def train_model(
     if os.path.exists(checkpoint_path):
         try:
             ckpt = torch.load(checkpoint_path, map_location=device)
-            if ckpt.get("cfg", {}).get("vocab_size") == actual_vocab and ckpt.get("cfg", {}).get("block_size") == cfg.block_size:
+            tok_hash = hashlib.sha256(repr(sorted(tok.state_dict().items(), key=str)).encode()).hexdigest()
+            if (ckpt.get("cfg", {}).get("vocab_size") == actual_vocab
+                    and ckpt.get("cfg", {}).get("block_size") == cfg.block_size
+                    and (ckpt.get("tokenizer_hash") == tok_hash
+                         or ckpt.get("tokenizer") == tok.state_dict())):
                 model.load_state_dict(ckpt["model_state"])
                 start_step = int(ckpt.get("steps_done", 0))
                 print(f"Resuming training from checkpoint at {start_step} steps")
@@ -595,6 +600,7 @@ def train_model(
         {
             "cfg": cfg.__dict__,
             "tokenizer": tok.state_dict(),
+            "tokenizer_hash": hashlib.sha256(repr(sorted(tok.state_dict().items(), key=str)).encode()).hexdigest(),
             "model_state": model.state_dict(),
             "steps_done": start_step + steps,
         },
