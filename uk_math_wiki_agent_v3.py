@@ -551,8 +551,21 @@ def train_model(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     text = build_training_corpus(extra_file=corpus_file, fetch_wiki=fetch_wiki)
 
-    tok = BPETokenizer(target_vocab_size=vocab_size)
-    tok.train(text)
+    tok = None
+    ckpt = None
+    start_step = 0
+    if os.path.exists(checkpoint_path):
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=device)
+            tok = BPETokenizer.from_state_dict(ckpt["tokenizer"])
+            print(f"Loaded checkpoint tokenizer ({len(tok.vocab)} tokens)")
+        except Exception as exc:
+            print("Checkpoint load failed; training a new tokenizer:", exc)
+            tok = None
+    if tok is None:
+        tok = BPETokenizer(target_vocab_size=vocab_size)
+        tok.train(text)
+
     actual_vocab = len(tok.vocab)
     data = torch.tensor(tok.encode(text), dtype=torch.long)
 
@@ -561,22 +574,15 @@ def train_model(
         raise ValueError("Training corpus is too small. Provide a larger --corpus file or pass --fetch-wiki.")
 
     model = TinyUKMathLM(cfg).to(device)
-    start_step = 0
-    if os.path.exists(checkpoint_path):
-        try:
-            ckpt = torch.load(checkpoint_path, map_location=device)
-            tok_hash = hashlib.sha256(repr(sorted(tok.state_dict().items(), key=str)).encode()).hexdigest()
-            if (ckpt.get("cfg", {}).get("vocab_size") == actual_vocab
-                    and ckpt.get("cfg", {}).get("block_size") == cfg.block_size
-                    and (ckpt.get("tokenizer_hash") == tok_hash
-                         or ckpt.get("tokenizer") == tok.state_dict())):
-                model.load_state_dict(ckpt["model_state"])
-                start_step = int(ckpt.get("steps_done", 0))
-                print(f"Resuming training from checkpoint at {start_step} steps")
-            else:
-                print("Checkpoint config differs; training fresh")
-        except Exception as exc:
-            print("Checkpoint load failed; training fresh:", exc)
+    if (ckpt is not None
+            and ckpt.get("cfg", {}).get("vocab_size") == actual_vocab
+            and ckpt.get("cfg", {}).get("block_size") == cfg.block_size):
+        model.load_state_dict(ckpt["model_state"])
+        start_step = int(ckpt.get("steps_done", 0))
+        print(f"Resuming training from checkpoint at {start_step} steps")
+    else:
+        print("No compatible checkpoint; training fresh")
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     max_start = len(data) - cfg.block_size - 1
