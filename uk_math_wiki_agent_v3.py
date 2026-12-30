@@ -637,6 +637,11 @@ _MATH_INTENT_RE = re.compile(
 def extract_math_expression(prompt: str) -> Optional[str]:
     """Extract an arithmetic expression only when math intent is clear (avoids '1914-1918' date ranges)."""
     cleaned = prompt.replace("×", "*").replace("÷", "/").replace("^", "**").strip()
+    cleaned = re.sub(r"\b(times|multiplied by)\b", "*", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<=\d)\s*x\s*(?=\d)", " * ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bdivided by\b", "/", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bplus\b", "+", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bminus\b", "-", cleaned, flags=re.IGNORECASE)
     has_intent = bool(_MATH_INTENT_RE.search(cleaned))
 
     # Match standalone arithmetic expression (entire string is numbers/operators)
@@ -652,7 +657,7 @@ def extract_math_expression(prompt: str) -> Optional[str]:
     if not has_intent:
         return None
 
-    match = re.search(r"([0-9][0-9\s+\-*/().%]*[+\-*/%][0-9\s+\-*/().%]*[0-9)])", cleaned)
+    match = re.search(r"(\(?[0-9][0-9\s+\-*/().%]*[+\-*/%][0-9\s+\-*/().%]*[0-9)])", cleaned)
     if not match:
         return None
 
@@ -678,6 +683,21 @@ def looks_like_fact_query(prompt: str) -> bool:
         "history of",
     )
     return p.startswith(starters) or "?" in p
+
+
+_FACT_QUERY_STRIP_RE = re.compile(
+    r"^(please\s+)?(can you\s+|could you\s+)?"
+    r"(tell me about|who (was|were|is|are)|what (is|are|was|were)|"
+    r"where (is|was|are)|when (did|was|is)|define|explain|history of|describe)\s+",
+    re.IGNORECASE,
+)
+
+
+def fact_query_topic(prompt: str) -> str:
+    """Strip question wording so 'Tell me about Ada Lovelace' searches 'Ada Lovelace'."""
+    topic = prompt.strip().rstrip("?").strip()
+    topic = _FACT_QUERY_STRIP_RE.sub("", topic).strip()
+    return topic if topic else prompt.strip()
 
 
 REPLY_CHAR_LIMIT = 64
@@ -737,7 +757,7 @@ def ask_agent(model: TinyUKMathLM, tok: BPETokenizer, prompt: str, max_tool_call
         clean_reply = completion.strip()
         # Fallback: if the small model didn't emit [WIKI:] on a factual question, search directly
         if not used_wiki and looks_like_fact_query(prompt):
-            fact = search_wikipedia(prompt)
+            fact = search_wikipedia(fact_query_topic(prompt))
             if not fact.startswith("No Wikipedia") and not fact.startswith("Wikipedia lookup failed"):
                 return cap_reply(enforce_uk_english(fact))
         return cap_reply(enforce_uk_english(clean_reply))
