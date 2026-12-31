@@ -547,8 +547,17 @@ def train_model(
     vocab_size: int = 1024,
     corpus_file: Optional[str] = None,
     fetch_wiki: bool = False,
+    total_steps: int = 10000,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if os.path.exists(checkpoint_path):
+        try:
+            prev = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            if int(prev.get("steps_done", 0)) >= total_steps:
+                print(f"TRAINING COMPLETE: {prev.get('steps_done')}/{total_steps} steps - nothing to do")
+                return
+        except Exception:
+            pass
     text = build_training_corpus(extra_file=corpus_file, fetch_wiki=fetch_wiki)
 
     tok = None
@@ -582,6 +591,12 @@ def train_model(
         print(f"Resuming training from checkpoint at {start_step} steps")
     else:
         print("No compatible checkpoint; training fresh")
+
+    if start_step >= total_steps:
+        print(f"TRAINING COMPLETE: {start_step}/{total_steps} steps - nothing to do")
+        return
+    steps = min(steps, total_steps - start_step)
+    print(f"training {steps} steps: {start_step} -> {start_step + steps} (cap {total_steps})")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
@@ -777,6 +792,7 @@ def main() -> None:
     p_train.add_argument("--vocab-size", type=int, default=1024)
     p_train.add_argument("--corpus", default=None, help="Path to local .txt corpus")
     p_train.add_argument("--fetch-wiki", action="store_true", help="Fetch British English Wikipedia articles for training")
+    p_train.add_argument("--total-steps", type=int, default=10000, help="Hard training cap")
 
     p_chat = sub.add_parser("chat")
     p_chat.add_argument("--ckpt", default="checkpoints/uk_math_wiki_v3.pt")
@@ -799,6 +815,7 @@ def main() -> None:
             args.vocab_size,
             args.corpus,
             args.fetch_wiki,
+            args.total_steps,
         )
     elif args.cmd == "wiki":
         print(enforce_uk_english(search_wikipedia(args.query)))

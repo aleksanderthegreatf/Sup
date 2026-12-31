@@ -20,10 +20,27 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: python uk_math_wiki_agent_v3.py train --ckpt checkpoints/uk_math_wiki_v3.pt --steps "${{ github.event.inputs.steps || '500' }}" --vocab-size 1024 --fetch-wiki
-      - run: |
+      - name: Train (capped at 10000 steps)
+        id: train
+        run: |
+          if [ -f checkpoints/uk_math_wiki_v3.pt ]; then
+            cur=$(python3 -c "import torch; print(int(torch.load('checkpoints/uk_math_wiki_v3.pt', map_location='cpu', weights_only=False).get('steps_done', 0)))")
+          else
+            cur=0
+          fi
+          if [ "$cur" -ge 10000 ]; then
+            echo "trained=false" >> "$GITHUB_OUTPUT"
+            echo "TRAINING COMPLETE: $cur/10000 steps - nothing to do"
+          else
+            python uk_math_wiki_agent_v3.py train --ckpt checkpoints/uk_math_wiki_v3.pt --steps "${{ github.event.inputs.steps || '500' }}" --vocab-size 1024 --fetch-wiki --total-steps 10000
+            echo "trained=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Commit
+        if: steps.train.outputs.trained == 'true'
+        run: |
+          after=$(python3 -c "import torch; print(int(torch.load('checkpoints/uk_math_wiki_v3.pt', map_location='cpu', weights_only=False).get('steps_done', 0)))")
           git config user.name "Vibe Agent"
           git config user.email "vibe@mistral.ai"
           git add checkpoints/
-          git commit -m "Train v3 agent: ${{ github.event.inputs.steps || '500' }} steps" || echo "no changes"
+          git commit -m "Train v3 agent: $after / 10000 steps" || echo "no changes"
           git push
