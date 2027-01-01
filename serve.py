@@ -6,6 +6,7 @@ training survives restarts (Render free has no persistent disk).
 """
 import json
 import os
+import re
 import subprocess
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -21,6 +22,7 @@ torch.set_num_threads(1)
 
 CKPT = "checkpoints/uk_math_wiki_v3.pt"
 DEVICE = "cpu"
+PING_UA = re.compile(r"cron|uptime|monitor|ping|health", re.IGNORECASE)
 
 
 def save_checkpoint_to_github():
@@ -110,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.path == "/health" or PING_UA.search(self.headers.get("User-Agent", "")):
+            return self._send(200, "ok", ctype="text/plain")
         if self.path == "/chat":
             return self._send(200, {"status": "ok", "agent": "uk-math-wiki-v3"})
         page = PAGE.encode()
